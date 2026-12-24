@@ -13,7 +13,14 @@ voice.edlight.org {
             roll_keep     5
             roll_keep_for 720h
         }
-        format json
+        # Never write the MonCash relay secret, or the path segments after
+        # /moncash/<env>/<area>/ (they can carry a merchant key), to disk.
+        # Caddy already redacts Authorization and Cookie headers.
+        format filter {
+            wrap json
+            request>headers>X-Moncash-Relay-Secret delete
+            request>uri regexp "^(/moncash/[^/?]+/[^/?]+/[^/?]+).*$" "${1}/…"
+        }
     }
 
     # Security headers
