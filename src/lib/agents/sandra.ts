@@ -6,6 +6,7 @@ import { resolveTenantForUser, resolveTenantForContext } from '@/lib/google/cont
 import { loadTenantTools, type TenantTool } from '@/lib/tools/tenant-tool-loader';
 import { generateFollowUps } from './follow-ups';
 import { getAIProvider, classifyProviderError } from '@/lib/ai';
+import { getChatModel } from '@/lib/ai/fallback';
 import type { ChatMessage, MessageContentPart } from '@/lib/ai/types';
 import { toolRegistry, executeTool } from '@/lib/tools';
 import { getSessionStore } from '@/lib/memory/session-store';
@@ -281,7 +282,7 @@ export async function runSandraAgent(
           userId: input.userId,
           channel: input.channel,
           language: input.language,
-          data: { latencyMs: Date.now() - agentStartMs, responseLength: content.length, toolsUsed, model: 'gpt-4o', cacheHit: false },
+          data: { latencyMs: Date.now() - agentStartMs, responseLength: content.length, toolsUsed, model: getChatModel(), cacheHit: false },
         });
 
         // Log capability gap when no tools ran (potential unmet action request)
