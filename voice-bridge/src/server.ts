@@ -2,9 +2,15 @@ import express from 'express'
 import { config } from './config'
 import { handleVerify, handleCallWebhook } from './webhook-handler'
 import { log } from './logger'
+import { createMonCashRelay } from './moncash-relay'
 
 export function createServer(): express.Application {
   const app = express()
+
+  // ── MonCash relay ─────────────────────────────────────────────────────────
+  // Mounted before express.json() so request bodies reach Digicel byte for byte.
+  // See docs/moncash-relay.md.
+  app.use('/moncash', createMonCashRelay())
 
   // Parse JSON bodies for incoming webhooks
   app.use(express.json())

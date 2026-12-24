@@ -1,12 +1,13 @@
 {
   "name": "sandra-voice-bridge",
   "version": "1.0.0",
-  "description": "WhatsApp Calling API ↔ OpenAI Realtime AI voice bridge for Sandra",
+  "description": "WhatsApp Calling API \u2194 OpenAI Realtime AI voice bridge for Sandra",
   "main": "dist/index.js",
   "scripts": {
     "build": "tsc",
     "start": "node dist/index.js",
-    "dev": "tsx watch src/index.ts"
+    "dev": "tsx watch src/index.ts",
+    "test": "node --import tsx --test src/**/*.test.ts"
   },
   "dependencies": {
     "express": "^4.18.2",

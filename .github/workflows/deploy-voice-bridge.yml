@@ -30,6 +30,27 @@ jobs:
           echo "${{ secrets.VM_SSH_KEY }}" > ~/.ssh/deploy_key
           ssh-keyscan -H ${{ secrets.VM_HOST }} >> ~/.ssh/known_hosts 2>/dev/null
 
+      # ── 2b. MonCash relay secret (optional) ───────────────────────────────
+      # If the MONCASH_RELAY_SECRET repo secret is set, hand it to the VM over
+      # SSH stdin (never on a command line); the deploy script below writes it
+      # into voice-bridge/.env. Unset = the relay stays off (it answers 503).
+      # The secret is only sent to a host whose key matches the pinned
+      # VM_SSH_KNOWN_HOSTS secret (no trust-on-first-use).
+      - name: Stage MonCash relay secret on VM
+        env:
+          MONCASH_RELAY_SECRET: ${{ secrets.MONCASH_RELAY_SECRET }}
+          VM_SSH_KNOWN_HOSTS: ${{ secrets.VM_SSH_KNOWN_HOSTS }}
+          VM_HOST: ${{ secrets.VM_HOST }}
+          VM_USER: ${{ secrets.VM_USER }}
+        run: |
+          if [ -z "$MONCASH_RELAY_SECRET" ]; then echo "MONCASH_RELAY_SECRET not set; skipping"; exit 0; fi
+          if [ -z "$VM_SSH_KNOWN_HOSTS" ]; then echo "::error::VM_SSH_KNOWN_HOSTS must be set before the relay secret is sent"; exit 1; fi
+          umask 077
+          printf '%s\n' "$VM_SSH_KNOWN_HOSTS" > ~/.ssh/pinned_known_hosts
+          printf '%s' "$MONCASH_RELAY_SECRET" | ssh -i ~/.ssh/deploy_key \
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/pinned_known_hosts \
+            "$VM_USER@$VM_HOST" 'umask 077; mkdir -p ~/.moncash-relay && chmod 700 ~/.moncash-relay && cat > ~/.moncash-relay/secret'
+
       - name: Pull & rebuild on VM
         env:
           VM_HOST: ${{ secrets.VM_HOST }}
@@ -56,12 +77,29 @@ jobs:
           sudo git -C "$REPO_DIR" checkout main 2>/dev/null || true
           sudo git -C "$REPO_DIR" pull --ff-only origin main
 
+          # MonCash relay secret staged by the previous step, if any. Built in a
+          # 0700 directory (never /tmp), cleaned up even if a step fails.
+          if [ -f ~/.moncash-relay/secret ]; then
+            echo "--- set MONCASH_RELAY_SECRET in voice-bridge/.env"
+            umask 077
+            ENV_NEW="$(mktemp ~/.moncash-relay/env.XXXXXX)"
+            trap 'rm -f ~/.moncash-relay/secret "$ENV_NEW"' EXIT
+            sudo touch "$BRIDGE_DIR/.env"
+            { sudo grep -v '^MONCASH_RELAY_SECRET=' "$BRIDGE_DIR/.env" || true; printf 'MONCASH_RELAY_SECRET=%s\n' "$(cat ~/.moncash-relay/secret)"; } > "$ENV_NEW"
+            sudo install -m 600 "$ENV_NEW" "$BRIDGE_DIR/.env"
+            rm -f ~/.moncash-relay/secret "$ENV_NEW"
+          fi
+
           # Rebuild image and recreate container (zero-downtime: build first, then swap)
           echo "--- docker compose build"
           sudo docker compose -f "$BRIDGE_DIR/docker-compose.yml" build voice-bridge
 
           echo "--- docker compose up"
           sudo docker compose -f "$BRIDGE_DIR/docker-compose.yml" up -d --no-build --remove-orphans voice-bridge caddy
+
+          # The Caddyfile is a bind mount: reload it so routing/log changes apply
+          echo "--- caddy reload"
+          sudo docker compose -f "$BRIDGE_DIR/docker-compose.yml" exec -T caddy caddy reload --config /etc/caddy/Caddyfile
 
           # Prune old images to keep disk clean
           sudo docker image prune -f --filter "until=24h" >/dev/null 2>&1 || true

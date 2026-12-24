@@ -2,6 +2,18 @@
 # Automatic TLS via Let's Encrypt (HTTP-01 challenge on port 80)
 # DNS record: voice.edlight.org → VM public IP
 
+# Global: the default logger (errors, reverse-proxy failures) can include
+# request headers and URIs too, so it gets the same redaction as the access log.
+{
+    log default {
+        format filter {
+            wrap console
+            request>headers>X-Moncash-Relay-Secret delete
+            request>uri regexp "^(/moncash/[^/?]+/[^/?]+/[^/?]+).*$" "${1}/…"
+        }
+    }
+}
+
 voice.edlight.org {
     # Forward all traffic to the voice-bridge container on the internal Docker network
     reverse_proxy voice-bridge:3001
@@ -13,7 +25,14 @@ voice.edlight.org {
             roll_keep     5
             roll_keep_for 720h
         }
-        format json
+        # Never write the MonCash relay secret, or the path segments after
+        # /moncash/<env>/<area>/ (they can carry a merchant key), to disk.
+        # Caddy already redacts Authorization and Cookie headers.
+        format filter {
+            wrap json
+            request>headers>X-Moncash-Relay-Secret delete
+            request>uri regexp "^(/moncash/[^/?]+/[^/?]+/[^/?]+).*$" "${1}/…"
+        }
     }
 
     # Security headers
