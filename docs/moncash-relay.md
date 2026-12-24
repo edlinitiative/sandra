@@ -154,3 +154,12 @@ and restart the container. The relay then answers 503.
   2. Redeploy the apps.
 
   Calls fail with 401 between the VM change and the app redeploys, so do it at a quiet hour.
+
+
+## Pinned VM host key (required before the relay secret is sent)
+The deploy workflow only sends `MONCASH_RELAY_SECRET` to a VM whose SSH host key matches the `VM_SSH_KNOWN_HOSTS` repo secret. Set it once (and again if the VM is rebuilt or its IP changes):
+
+```
+gh secret set VM_SSH_KNOWN_HOSTS -R edlinitiative/sandra --body "<VM_IP> ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIE5UOYr8oiOB2UEwGnoQ/o60vTCiVxIm9Atd342PzXU/"
+```
+(ed25519 host key read on Dec 24 2026 from 148.116.73.229; if you reserve a new IP, re-read it with `ssh-keyscan -t ed25519 <new IP>` and compare it with a login you trust.)

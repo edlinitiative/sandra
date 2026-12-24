@@ -38,7 +38,7 @@ export const SECRET_HEADER = 'x-moncash-relay-secret'
 const ALLOWED_PATH = /^\/(?:Api|MerChantApi)\/[A-Za-z0-9/_\-.]*$|^\/Moncash-middleware\/Checkout\/[A-Za-z0-9/_\-.=%+]*$/
 
 const FORWARDED_REQUEST_HEADERS = ['authorization', 'content-type', 'accept', 'accept-language']
-const FORWARDED_RESPONSE_HEADERS = ['content-type', 'cache-control', 'location']
+const FORWARDED_RESPONSE_HEADERS = ['content-type', 'cache-control']
 
 const MIN_SECRET_LENGTH = 24
 
