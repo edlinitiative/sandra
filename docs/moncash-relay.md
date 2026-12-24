@@ -60,8 +60,9 @@ safe to merge the app changes before the relay is live.
 
 ### 1. Reserve the VM's public IP (Oracle console). Do this first.
 
-The VM currently has an **ephemeral** public IP (148.116.73.229). It can change
-if the instance is stopped. Digicel must get an IP that never changes.
+**Done on Dec 24 2026.** The VM's public IP is now the reserved **147.15.133.107**
+(named `sandra-vm-ip`; the old ephemeral 148.116.73.229 was released), and
+voice.edlight.org points at it. These steps are kept in case the VM is rebuilt.
 
 1. Go to OCI console → **Networking → IP management → Reserved public IPs → Reserve public IP address**, in the same compartment and region as the VM.
 2. Go to **Compute → Instances → (the VM) → Attached VNICs → primary VNIC → IPv4 addresses**. On the primary private IP, choose **Edit**:
@@ -160,6 +161,6 @@ and restart the container. The relay then answers 503.
 The deploy workflow only sends `MONCASH_RELAY_SECRET` to a VM whose SSH host key matches the `VM_SSH_KNOWN_HOSTS` repo secret. Set it once (and again if the VM is rebuilt or its IP changes):
 
 ```
-gh secret set VM_SSH_KNOWN_HOSTS -R edlinitiative/sandra --body "<VM_IP> ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIE5UOYr8oiOB2UEwGnoQ/o60vTCiVxIm9Atd342PzXU/"
+gh secret set VM_SSH_KNOWN_HOSTS -R edlinitiative/sandra --body "147.15.133.107 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIE5UOYr8oiOB2UEwGnoQ/o60vTCiVxIm9Atd342PzXU/"
 ```
-(ed25519 host key read on Dec 24 2026 from 148.116.73.229; if you reserve a new IP, re-read it with `ssh-keyscan -t ed25519 <new IP>` and compare it with a login you trust.)
+(ed25519 host key read on Dec 24 2026, unchanged after the IP moved to 147.15.133.107; if the IP changes again, re-read it with `ssh-keyscan -t ed25519 <new IP>` and compare it with a login you trust.)
