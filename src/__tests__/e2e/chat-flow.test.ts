@@ -49,6 +49,8 @@ vi.mock('@/lib/memory/session-store', () => ({
   getPrismaSessionStore: () => ({
     getMessages: mockGetHistory,
     getSession: mockGetSession,
+    createSession: vi.fn(async (p: Record<string, unknown>) => ({ ...p })),
+    updateSession: vi.fn(async () => ({})),
   }),
 }));
 

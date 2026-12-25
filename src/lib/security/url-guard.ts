@@ -397,14 +397,35 @@ interface RawResponse {
 
 function requestOnce(
   url: URL,
-  opts: Required<Pick<SafeFetchOptions, 'maxBytes'>> & { headers: Record<string, string>; resolver: Resolver; policy: GuardPolicy; deadline: number },
+  opts: Required<Pick<SafeFetchOptions, 'maxBytes'>> & {
+    headers: Record<string, string>;
+    resolver: Resolver;
+    policy: GuardPolicy;
+    deadline: number;
+    /** Overall abort signal shared by every hop (fires at the deadline). */
+    signal: AbortSignal;
+  },
 ): Promise<RawResponse> {
   return new Promise((resolve, reject) => {
     const remaining = opts.deadline - Date.now();
-    if (remaining <= 0) {
+    if (remaining <= 0 || opts.signal.aborted) {
       reject(new UnsafeUrlError('Request timed out'));
       return;
     }
+    let settled = false;
+    const settle = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      opts.signal.removeEventListener('abort', onAbort);
+      fn();
+    };
+    // The socket `timeout` option below is only an idle timeout; this abort
+    // enforces the overall deadline even against a slow-drip server.
+    const onAbort = () => {
+      const err = new UnsafeUrlError('Request timed out');
+      settle(() => reject(err));
+      req.destroy(err);
+    };
     const mod = url.protocol === 'https:' ? https : http;
     const req = mod.request(
       url,
@@ -419,20 +440,24 @@ function requestOnce(
         const status = res.statusCode ?? 0;
         // Redirect: do not read the body
         if (status >= 300 && status < 400) {
-          res.resume();
-          resolve({ status, headers: res.headers, body: Buffer.alloc(0) });
+          // Close the connection instead of draining it: a redirect body can
+          // be unbounded, and resume() would read all of it.
+          const headers = res.headers;
+          res.destroy();
+          settle(() => resolve({ status, headers, body: Buffer.alloc(0) }));
           return;
         }
+        res.on('error', (err: Error) => settle(() => reject(err)));
         const ct = String(res.headers['content-type'] ?? '');
         if (!isTextual(ct)) {
           res.destroy();
-          reject(new UnsafeUrlError(`Unsupported content type: ${ct.split(';')[0]}`));
+          settle(() => reject(new UnsafeUrlError(`Unsupported content type: ${ct.split(';')[0]}`)));
           return;
         }
         const declared = Number(res.headers['content-length'] ?? 0);
         if (declared && declared > opts.maxBytes * 4) {
           res.destroy();
-          reject(new UnsafeUrlError('Response too large'));
+          settle(() => reject(new UnsafeUrlError('Response too large')));
           return;
         }
         const enc = String(res.headers['content-encoding'] ?? '').toLowerCase();
@@ -443,14 +468,11 @@ function requestOnce(
 
         const chunks: Buffer[] = [];
         let size = 0;
-        let done = false;
         const finish = () => {
-          if (done) return;
-          done = true;
-          resolve({ status, headers: res.headers, body: Buffer.concat(chunks) });
+          settle(() => resolve({ status, headers: res.headers, body: Buffer.concat(chunks) }));
         };
         stream.on('data', (chunk: Buffer) => {
-          if (done) return;
+          if (settled) return;
           size += chunk.length;
           if (size > opts.maxBytes) {
             // Keep what we have (truncate) and stop reading.
@@ -462,18 +484,14 @@ function requestOnce(
           chunks.push(chunk);
         });
         stream.on('end', finish);
-        stream.on('error', (err: Error) => {
-          if (!done) {
-            done = true;
-            reject(err);
-          }
-        });
+        stream.on('error', (err: Error) => settle(() => reject(err)));
       },
     );
     req.on('timeout', () => {
       req.destroy(new UnsafeUrlError('Request timed out'));
     });
-    req.on('error', reject);
+    req.on('error', (err) => settle(() => reject(err)));
+    opts.signal.addEventListener('abort', onAbort, { once: true });
     req.end();
   });
 }
@@ -490,23 +508,37 @@ export async function safeFetchText(raw: string, options: SafeFetchOptions = {})
   const deadline = Date.now() + (options.timeoutMs ?? 10_000);
   const headers = { 'User-Agent': 'Sandra-AI-Agent/1.0', Accept: 'text/html,text/plain,application/xhtml+xml,application/json;q=0.9,*/*;q=0.5', ...(options.headers ?? {}) };
 
-  let current = raw;
-  for (let hop = 0; hop <= maxRedirects; hop++) {
-    const { url } = await assertSafeUrl(current, resolver, policy);
-    const res = await requestOnce(url, { maxBytes, headers, resolver, policy, deadline });
-    if (res.status >= 300 && res.status < 400) {
-      const loc = res.headers.location;
-      if (!loc) throw new UnsafeUrlError(`Redirect without location (${res.status})`);
-      if (hop === maxRedirects) throw new UnsafeUrlError('Too many redirects');
-      current = new URL(Array.isArray(loc) ? loc[0]! : loc, url).toString();
-      continue;
+  // One abort signal for the whole fetch: DNS checks and every redirect hop
+  // share the same overall deadline.
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), Math.max(0, deadline - Date.now()));
+  const timedOut = new Promise<never>((_, reject) => {
+    controller.signal.addEventListener('abort', () => reject(new UnsafeUrlError('Request timed out')), { once: true });
+  });
+  timedOut.catch(() => {}); // never an unhandled rejection
+  const withDeadline = <T>(p: Promise<T>): Promise<T> => Promise.race([p, timedOut]);
+
+  try {
+    let current = raw;
+    for (let hop = 0; hop <= maxRedirects; hop++) {
+      const { url } = await withDeadline(assertSafeUrl(current, resolver, policy));
+      const res = await requestOnce(url, { maxBytes, headers, resolver, policy, deadline, signal: controller.signal });
+      if (res.status >= 300 && res.status < 400) {
+        const loc = res.headers.location;
+        if (!loc) throw new UnsafeUrlError(`Redirect without location (${res.status})`);
+        if (hop === maxRedirects) throw new UnsafeUrlError('Too many redirects');
+        current = new URL(Array.isArray(loc) ? loc[0]! : loc, url).toString();
+        continue;
+      }
+      return {
+        status: res.status,
+        url: url.toString(),
+        contentType: String(res.headers['content-type'] ?? ''),
+        body: res.body.toString('utf8'),
+      };
     }
-    return {
-      status: res.status,
-      url: url.toString(),
-      contentType: String(res.headers['content-type'] ?? ''),
-      body: res.body.toString('utf8'),
-    };
+    throw new UnsafeUrlError('Too many redirects');
+  } finally {
+    clearTimeout(timer);
   }
-  throw new UnsafeUrlError('Too many redirects');
 }

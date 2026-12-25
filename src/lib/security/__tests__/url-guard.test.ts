@@ -185,6 +185,8 @@ describe('safeFetchText', () => {
   let server: http.Server;
   let port = 0;
   const big = 'x'.repeat(50_000);
+  let redirectBodyBytes = 0;
+  let redirectClosed = false;
 
   beforeAll(async () => {
     server = http.createServer((req, res) => {
@@ -209,6 +211,31 @@ describe('safeFetchText', () => {
       } else if (req.url === '/binary') {
         res.writeHead(200, { 'content-type': 'application/octet-stream' });
         res.end('bin');
+      } else if (req.url === '/redirect-endless-body') {
+        // A redirect whose body never ends. The fetcher must close the
+        // connection instead of draining it.
+        res.writeHead(302, { location: '/ok', 'content-type': 'text/plain' });
+        const chunk = Buffer.alloc(64 * 1024, 'y');
+        const pump = () => {
+          while (!res.destroyed && res.write(chunk)) redirectBodyBytes += chunk.length;
+          if (!res.destroyed) res.once('drain', pump);
+        };
+        res.on('close', () => {
+          redirectClosed = true;
+        });
+        pump();
+      } else if (req.url === '/drip') {
+        // Sends a byte every 100 ms forever: never idle long enough for a
+        // socket idle timeout, so only an overall deadline stops it.
+        res.writeHead(200, { 'content-type': 'text/plain' });
+        const t = setInterval(() => {
+          if (res.destroyed) clearInterval(t);
+          else res.write('.');
+        }, 100);
+        res.on('close', () => clearInterval(t));
+      } else if (req.url === '/redirect-to-slow') {
+        res.writeHead(302, { location: '/slow' });
+        res.end();
       } else if (req.url === '/slow') {
         setTimeout(() => {
           res.writeHead(200, { 'content-type': 'text/plain' });
@@ -257,6 +284,29 @@ describe('safeFetchText', () => {
 
   it('re-validates redirect targets: host resolving to a private address', async () => {
     await expect(safeFetchText(`${base()}/redirect-internal-host`, { resolver, policy: policy() })).rejects.toThrow(/non-public/);
+  });
+
+  it('does not drain a redirect body: closes the connection and moves on', async () => {
+    const t0 = Date.now();
+    const res = await safeFetchText(`${base()}/redirect-endless-body`, { resolver, policy: policy(), timeoutMs: 3_000 });
+    expect(res.body).toContain('hello');
+    expect(Date.now() - t0).toBeLessThan(2_000);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(redirectClosed).toBe(true);
+    // Only what fit in socket buffers before we hung up — not an endless read.
+    expect(redirectBodyBytes).toBeLessThan(16 * 1024 * 1024);
+  });
+
+  it('applies the overall deadline to a slow-drip body (not just socket idle time)', async () => {
+    const t0 = Date.now();
+    await expect(safeFetchText(`${base()}/drip`, { resolver, policy: policy(), timeoutMs: 400 })).rejects.toThrow(/timed out/);
+    expect(Date.now() - t0).toBeLessThan(1_500);
+  });
+
+  it('applies the overall deadline across redirect hops', async () => {
+    const t0 = Date.now();
+    await expect(safeFetchText(`${base()}/redirect-to-slow`, { resolver, policy: policy(), timeoutMs: 300 })).rejects.toThrow(/timed out/);
+    expect(Date.now() - t0).toBeLessThan(1_500);
   });
 
   it('caps the number of redirects', async () => {

@@ -94,6 +94,7 @@ export class PrismaSessionStore implements ISessionStore {
     language?: string;
     userId?: string;
     title?: string;
+    metadata?: Record<string, unknown>;
   }): Promise<Session> {
     const session = await dbCreateSession(db, {
       id: params.id,
@@ -101,6 +102,7 @@ export class PrismaSessionStore implements ISessionStore {
       language: params.language ?? 'en',
       userId: params.userId,
       title: params.title,
+      metadata: params.metadata,
     });
     log.info(`Created session: ${session.id}`, { channel: session.channel, language: session.language });
     return session;

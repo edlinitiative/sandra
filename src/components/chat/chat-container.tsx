@@ -28,6 +28,11 @@ interface Message {
   followUps?: string[];
 }
 
+/** Web chat session ids are plain UUIDs; channel sessions look like `voice:…`. */
+function isWebSessionId(id: string | null | undefined): id is string {
+  return typeof id === 'string' && id.length > 0 && !id.includes(':');
+}
+
 export function ChatContainer() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [isLoading, setIsLoading] = useState(false);
@@ -162,8 +167,12 @@ export function ChatContainer() {
       };
       setMessages((prev) => [...prev, userMessage, assistantMessage]);
 
-      if (!storedSessionIdRef.current && result.sessionId) {
-        setSessionId(result.sessionId);
+      if (!storedSessionIdRef.current) {
+        // The voice route answers with its own channel session id
+        // (`voice:<id>`), which the web chat routes refuse — keep the web id.
+        setSessionId(
+          result.sessionId && isWebSessionId(result.sessionId) ? result.sessionId : sessionIdRef.current,
+        );
       }
 
       // Play back the audio response
@@ -210,7 +219,9 @@ export function ChatContainer() {
         const result = await streamMessage(
           {
             message: content,
-            sessionId: sessionIdRef.current,
+            // Channel ids (e.g. a stored `voice:…`) are refused by the web routes;
+            // send none and adopt the fresh session the server returns.
+            sessionId: isWebSessionId(sessionIdRef.current) ? sessionIdRef.current : undefined,
             userId: userIdRef.current ?? undefined,
             language: languageRef.current,
           },
@@ -248,7 +259,9 @@ export function ChatContainer() {
 
         setMessages((prev) => [...prev, assistantMessage]);
 
-        if (!storedSessionIdRef.current && result.sessionId) {
+        // The server may start a new session (e.g. the stored one belongs to
+        // another account) — always follow the id it answered with.
+        if (result.sessionId && result.sessionId !== storedSessionIdRef.current) {
           setSessionId(result.sessionId);
         }
       } catch (err) {

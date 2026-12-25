@@ -1,6 +1,7 @@
 /**
  * Route-level behaviour of the anonymous chat quotas:
- *   - unauthenticated requests are checked BEFORE any user/session rows are created
+ *   - unauthenticated requests are checked BEFORE any user/session rows are created,
+ *     keyed by the server-issued visitor cookie
  *   - a denied request gets a 429 with a multilingual message and never reaches the agent
  *   - authenticated requests (Bearer / API key / NextAuth) skip the anonymous quotas
  */
@@ -17,8 +18,9 @@ beforeAll(async () => {
 const h = vi.hoisted(() => ({
   runSandraAgent: vi.fn(),
   runSandraAgentStream: vi.fn(),
-  resolveCanonicalUser: vi.fn(),
-  ensureSessionContinuity: vi.fn(),
+  resolveUser: vi.fn(),
+  createSession: vi.fn(),
+  getSession: vi.fn(),
   authenticateRequest: vi.fn(),
   checkAndConsume: vi.fn(),
 }));
@@ -29,14 +31,17 @@ vi.mock('@/lib/i18n', () => ({
   resolveLanguage: ({ explicit, sessionLanguage }: { explicit?: string; sessionLanguage?: string }) =>
     explicit ?? sessionLanguage ?? 'en',
 }));
-vi.mock('@/lib/memory/session-continuity', () => ({
-  getSessionLanguage: vi.fn().mockResolvedValue(undefined),
-  ensureSessionContinuity: h.ensureSessionContinuity,
+vi.mock('@/lib/memory/session-store', () => ({
+  getPrismaSessionStore: () => ({
+    getSession: h.getSession,
+    createSession: h.createSession,
+    updateSession: vi.fn(async () => ({})),
+  }),
 }));
-vi.mock('@/lib/users/canonical-user', () => ({
-  getCanonicalUserLanguage: vi.fn().mockResolvedValue(undefined),
-  resolveCanonicalUser: h.resolveCanonicalUser,
-}));
+vi.mock('@/lib/db', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/db')>();
+  return { ...actual, resolveUserByExternalId: h.resolveUser, getUserByExternalId: vi.fn(async () => null) };
+});
 vi.mock('@/lib/config', () => ({
   env: { OPENAI_API_KEY: 'sk-test-validkeyfortesting', OPENAI_MODEL: 'gpt-4o' },
   APP_NAME: 'Sandra',
@@ -64,8 +69,9 @@ function req(path: string, body: unknown, headers: Record<string, string> = {}):
 
 beforeEach(() => {
   vi.clearAllMocks();
-  h.resolveCanonicalUser.mockResolvedValue({ userId: 'anon-user' });
-  h.ensureSessionContinuity.mockResolvedValue(undefined);
+  h.resolveUser.mockResolvedValue({ id: 'anon-user', language: null });
+  h.getSession.mockResolvedValue(null);
+  h.createSession.mockImplementation(async (p: Record<string, unknown>) => ({ ...p }));
   h.authenticateRequest.mockResolvedValue({ authenticated: false, error: 'none' });
   h.runSandraAgent.mockResolvedValue({
     response: 'hi',
@@ -87,9 +93,11 @@ describe('POST /api/chat — anonymous quotas', () => {
     expect(body.error.code).toBe('ANON_RATE_LIMITED');
     expect(body.error.message).toMatch(/messages/);
     expect(body.error.details.messages.ht).toBeTruthy();
-    expect(h.checkAndConsume).toHaveBeenCalledWith({ visitorId: '3f0e0c4e-8d7a-4b1e-9a51-0c2f9b7f4a11', ip: '203.0.113.5' });
-    expect(h.resolveCanonicalUser).not.toHaveBeenCalled();
-    expect(h.ensureSessionContinuity).not.toHaveBeenCalled();
+    // Visitor = the server-issued cookie id, not anything from the body.
+    expect(h.checkAndConsume).toHaveBeenCalledWith({ visitorId: expect.stringMatching(/^anon:/), ip: '203.0.113.5' });
+    expect(res.headers.get('set-cookie')).toMatch(/^sandra_anon=/);
+    expect(h.resolveUser).not.toHaveBeenCalled();
+    expect(h.createSession).not.toHaveBeenCalled();
     expect(h.runSandraAgent).not.toHaveBeenCalled();
   });
 
@@ -124,7 +132,8 @@ describe('POST /api/chat/stream — anonymous quotas', () => {
     expect(res.status).toBe(429);
     const body = (await res.json()) as { error: { message: string } };
     expect(body.error.message).toMatch(/Tanpri/);
-    expect(h.resolveCanonicalUser).not.toHaveBeenCalled();
+    expect(h.resolveUser).not.toHaveBeenCalled();
+    expect(h.createSession).not.toHaveBeenCalled();
     expect(h.runSandraAgentStream).not.toHaveBeenCalled();
   });
 

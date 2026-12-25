@@ -44,6 +44,10 @@ const inputSchema = z.object({
     .describe("Language for the summary: 'en', 'fr', or 'ht'. Defaults to the session language."),
 });
 
+function hasScope(context: ToolContext, scope: string): boolean {
+  return Array.isArray(context.scopes) && context.scopes.includes(scope);
+}
+
 async function fetchUrlContent(url: string): Promise<string> {
   // SSRF-safe fetch: validates scheme/host/port, resolves DNS and refuses
   // internal addresses, pins the connection, re-checks every redirect hop,
@@ -103,6 +107,11 @@ const summarizeDocumentTool: SandraTool = {
 
       } else if (params.type === 'drive') {
         if (!params.id) return { success: false, data: null, error: "A file ID is required when type is 'drive'." };
+        // Defence in depth: requiredScopes is [] because URL summaries are public,
+        // so enforce the Drive scope here for the Drive source.
+        if (!hasScope(context, 'drive:read')) {
+          return { success: false, data: null, error: 'You do not have permission to read Google Drive files.' };
+        }
         if (!userId) return { success: false, data: null, error: 'Authentication required to read Drive files.' };
 
         const tenantId = await resolveTenantForUser(userId);
@@ -120,6 +129,9 @@ const summarizeDocumentTool: SandraTool = {
 
       } else if (params.type === 'gmail') {
         if (!params.id) return { success: false, data: null, error: "A message ID is required when type is 'gmail'." };
+        if (!hasScope(context, 'gmail:read')) {
+          return { success: false, data: null, error: 'You do not have permission to read Gmail.' };
+        }
         if (!userId) return { success: false, data: null, error: 'Authentication required to read Gmail.' };
 
         const tenantId = await resolveTenantForUser(userId);
