@@ -1,10 +1,12 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
 vi.mock('@/lib/db', () => ({ db: {} }));
+import { db } from '@/lib/db';
 
 import {
   AnonChatLimiter,
   MemoryAnonQuotaStore,
+  PrismaAnonQuotaStore,
   anonLimitResponse,
   decide,
   getAnonChatLimitConfig,
@@ -166,10 +168,7 @@ describe('AnonChatLimiter', () => {
   it('falls back to in-memory counts when the persistent store fails', async () => {
     process.env.ANON_CHAT_MAX_PER_HOUR = '2';
     const failing: AnonQuotaStore = {
-      counts: async () => {
-        throw new Error('db down');
-      },
-      record: async () => {
+      reserve: async () => {
         throw new Error('db down');
       },
     };
@@ -178,22 +177,63 @@ describe('AnonChatLimiter', () => {
     expect(r.map((x) => x.allowed)).toEqual([true, true, false]);
   });
 
-  it('uses the higher of persistent and in-memory counts (cross-instance)', async () => {
+  it('rejects when the shared (cross-instance) store is over the limit, and gives the local slot back', async () => {
     process.env.ANON_CHAT_MAX_PER_HOUR = '20';
     const persistent: AnonQuotaStore = {
-      counts: async () => ({
-        visitorHour: 20,
-        visitorDay: 20,
-        ip10Min: 0,
-        ipDay: 0,
-        ipIdentitiesHour: 1,
-        visitorSeenForIpHour: true,
-        globalDay: 20,
+      reserve: async (_v, _ip, _now, cfg) => ({
+        decision: decide(
+          { visitorHour: 20, visitorDay: 20, ip10Min: 0, ipDay: 0, ipIdentitiesHour: 1, visitorSeenForIpHour: true, globalDay: 20 },
+          cfg,
+        ),
+        release: async () => {},
       }),
-      record: async () => {},
     };
-    const limiter = new AnonChatLimiter(new MemoryAnonQuotaStore(), persistent);
+    const memory = new MemoryAnonQuotaStore();
+    const limiter = new AnonChatLimiter(memory, persistent);
     expect(await limiter.checkAndConsume({ visitorId: 'v', ip: '1.2.3.4' })).toMatchObject({ allowed: false, reason: 'visitor_hour' });
+    // The in-memory reservation was released: nothing is counted locally.
+    expect(memory.counts('x', 'y', Date.now()).globalDay).toBe(0);
+  });
+
+  it('parallel requests cannot exceed the limit (atomic in-memory reservation)', async () => {
+    process.env.ANON_CHAT_MAX_PER_HOUR = '5';
+    // A slow shared store widens the window between "count" and "record" —
+    // with the old check-then-record flow all 50 requests got through.
+    const slow: AnonQuotaStore = {
+      reserve: async () => {
+        await new Promise((r) => setTimeout(r, 20));
+        return { decision: { allowed: true }, release: async () => {} };
+      },
+    };
+    const limiter = new AnonChatLimiter(new MemoryAnonQuotaStore(), slow);
+    const results = await Promise.all(
+      Array.from({ length: 50 }, () => limiter.checkAndConsume({ visitorId: 'v', ip: '1.2.3.4' })),
+    );
+    expect(results.filter((r) => r.allowed)).toHaveLength(5);
+  });
+
+  it('parallel requests cannot exceed the limit across instances (serialized shared store)', async () => {
+    process.env.ANON_CHAT_MAX_PER_HOUR = '3';
+    // Emulates PrismaAnonQuotaStore: a lock serializes insert → count → decide.
+    const shared = new MemoryAnonQuotaStore();
+    let chain: Promise<unknown> = Promise.resolve();
+    const lockedStore: AnonQuotaStore = {
+      reserve: (v, ip, now, cfg) => {
+        const run = chain.then(async () => {
+          await new Promise((r) => setTimeout(r, 2));
+          return shared.reserveSync(v, ip, now, cfg);
+        });
+        chain = run.catch(() => {});
+        return run;
+      },
+    };
+    // Two "instances", each with its own memory but the same shared store.
+    const a = new AnonChatLimiter(new MemoryAnonQuotaStore(), lockedStore);
+    const b = new AnonChatLimiter(new MemoryAnonQuotaStore(), lockedStore);
+    const results = await Promise.all(
+      Array.from({ length: 20 }, (_, i) => (i % 2 ? a : b).checkAndConsume({ visitorId: 'v', ip: '1.2.3.4' })),
+    );
+    expect(results.filter((r) => r.allowed)).toHaveLength(3);
   });
 
   it('does not count rejected messages', async () => {
@@ -242,5 +282,51 @@ describe('helpers', () => {
       error: { message: string };
     };
     expect(fr.error.message).toMatch(/visiteurs/);
+  });
+});
+
+describe('PrismaAnonQuotaStore — atomic reservation', () => {
+  function fakeDb(existing: { visitorHour: number }) {
+    const calls: string[] = [];
+    const tx = {
+      $queryRaw: vi.fn(async (strings: TemplateStringsArray, ...values: unknown[]) => {
+        const sql = strings.join('?');
+        if (sql.includes('pg_advisory_xact_lock')) {
+          calls.push(`lock:${String(values[0])}`);
+          return [{ n: 1 }];
+        }
+        calls.push(`count(excluding ${String(values[values.length - 1])})`);
+        return [{ visitorHour: existing.visitorHour, visitorDay: existing.visitorHour, ip10Min: 0, ipDay: 0, ipIdentitiesHour: 1, visitorSeenForIpHour: true, globalDay: existing.visitorHour }];
+      }),
+      analyticsEvent: {
+        create: vi.fn(async () => {
+          calls.push('insert');
+          return { id: 'row-1' };
+        }),
+        delete: vi.fn(async () => {
+          calls.push('delete');
+          return {};
+        }),
+      },
+    };
+    Object.assign(db as object, {
+      $transaction: vi.fn(async (fn: (t: typeof tx) => Promise<unknown>) => fn(tx)),
+      analyticsEvent: { delete: vi.fn(async () => ({})), deleteMany: vi.fn(async () => ({})) },
+    });
+    return { calls, tx };
+  }
+
+  it('locks IP then global, inserts its row first, counts the rest, and keeps the row when allowed', async () => {
+    const { calls } = fakeDb({ visitorHour: 3 });
+    const r = await new PrismaAnonQuotaStore().reserve('v', 'ip', Date.now(), getAnonChatLimitConfig());
+    expect(r.decision.allowed).toBe(true);
+    expect(calls).toEqual(['lock:anon_quota:ip:ip', 'lock:anon_quota:global', 'insert', 'count(excluding row-1)']);
+  });
+
+  it('deletes its row and rejects when over the limit', async () => {
+    const { calls } = fakeDb({ visitorHour: 20 });
+    const r = await new PrismaAnonQuotaStore().reserve('v', 'ip', Date.now(), getAnonChatLimitConfig());
+    expect(r.decision).toMatchObject({ allowed: false, reason: 'visitor_hour' });
+    expect(calls).toEqual(['lock:anon_quota:ip:ip', 'lock:anon_quota:global', 'insert', 'count(excluding row-1)', 'delete']);
   });
 });

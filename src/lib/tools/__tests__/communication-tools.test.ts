@@ -215,6 +215,23 @@ describe('summarizeDocument', () => {
     expect(data.summary).toBe('Sandra has made great progress.');
   });
 
+  it('refuses a Drive document without the drive:read scope (even with a userId)', async () => {
+    const noDrive: ToolContext = { sessionId: 'sess-2', userId: 'user-2', scopes: ['gmail:read'] };
+    const result = await tool.handler({ type: 'drive', id: 'f-1' }, noDrive);
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/permission/i);
+    expect(mockResolveTenantForUser).not.toHaveBeenCalled();
+    expect(mockGetFileById).not.toHaveBeenCalled();
+  });
+
+  it('refuses a Gmail message without the gmail:read scope (even with a userId)', async () => {
+    const noGmail: ToolContext = { sessionId: 'sess-3', userId: 'user-3', scopes: ['drive:read'] };
+    const result = await tool.handler({ type: 'gmail', id: 'm-1' }, noGmail);
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/permission/i);
+    expect(mockResolveTenantForUser).not.toHaveBeenCalled();
+  });
+
   it('summarizes a URL using the SSRF-safe fetcher', async () => {
     mockSafeFetchText.mockResolvedValueOnce({
       status: 200,

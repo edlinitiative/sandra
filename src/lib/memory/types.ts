@@ -53,6 +53,7 @@ export interface ISessionStore {
     language?: string;
     userId?: string;
     title?: string;
+    metadata?: Record<string, unknown>;
   }): Promise<Session>;
 
   getSession(sessionId: string): Promise<Session | null>;

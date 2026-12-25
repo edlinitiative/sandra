@@ -89,6 +89,16 @@ vi.mock('@/lib/utils/auth', () => ({
   requireAdminAuth: mockRequireAdminAuth,
 }));
 
+// Web chat session ownership (src/lib/security/web-chat-identity.ts): a brand-new
+// session id is created for the caller and kept.
+vi.mock('@/lib/memory/session-store', () => ({
+  getPrismaSessionStore: () => ({
+    getSession: vi.fn(async () => null),
+    createSession: vi.fn(async (p: Record<string, unknown>) => ({ ...p })),
+    updateSession: vi.fn(async () => ({})),
+  }),
+}));
+
 vi.mock('@/lib/memory/session-continuity', () => ({
   getSessionLanguage: mockGetSessionLanguage,
   ensureSessionContinuity: mockEnsureSessionContinuity,

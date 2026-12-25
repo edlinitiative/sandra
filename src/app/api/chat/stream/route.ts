@@ -1,19 +1,16 @@
 import { z } from 'zod';
 import { runSandraAgentStream } from '@/lib/agents';
 import { generateFollowUps } from '@/lib/agents/follow-ups';
-import { resolveLanguage } from '@/lib/i18n';
-import { ensureSessionContinuity, getSessionLanguage } from '@/lib/memory/session-continuity';
-import { getCanonicalUserLanguage, resolveCanonicalUser } from '@/lib/users/canonical-user';
-import { authenticateRequest, getScopesForRole } from '@/lib/auth';
 import { setCorrelationId, clearCorrelationId } from '@/lib/tools/resilience';
 import { env } from '@/lib/config';
-import { db, getUserById } from '@/lib/db';
-import type { UserRole } from '@/lib/auth/types';
+import { getOrIssueAnonVisitor, withAnonCookie, type AnonVisitor } from '@/lib/security/anon-identity';
+import { bindWebChatSession, resolveWebChatCaller, SessionForbiddenError } from '@/lib/security/web-chat-identity';
 import { anonLimitResponse, getAnonChatLimiter, getClientIp } from '@/lib/security/anon-chat-limits';
 
 const chatRequestSchema = z.object({
   message: z.string().min(1, 'Message is required').max(10000),
   sessionId: z.string().min(1).optional(),
+  /** Accepted for backwards compatibility and ignored — see below. */
   userId: z.string().optional(),
   language: z.string().optional(),
   channel: z.enum(['web', 'whatsapp', 'instagram', 'email', 'voice']).optional().default('web'),
@@ -37,6 +34,7 @@ function isApiKeyMissing(): boolean {
 export async function POST(request: Request) {
   const requestId = crypto.randomUUID();
   setCorrelationId(requestId);
+  let anonVisitor: AnonVisitor | null = null;
 
   try {
     const body = await request.json();
@@ -55,84 +53,41 @@ export async function POST(request: Request) {
       );
     }
 
-    const { message, userId: rawUserId, channel } = parsed.data;
+    // `userId` in the body is deliberately ignored: identity comes from the
+    // NextAuth session / Bearer token / API key, or for anonymous visitors
+    // from the signed visitor cookie (see src/lib/security/web-chat-identity.ts).
+    const { message } = parsed.data;
+
     // Resolve auth FIRST — before any user/session rows are created — so that
     // unauthenticated visitors can be held to the anonymous quotas.
-    // NextAuth session first, then Bearer token / API key, then guest.
-    let scopes = getScopesForRole('guest');
-    let authTenantId: string | undefined;
-    let authUserId: string | null = null;
-    let resolvedUserRole: UserRole = 'guest';
-    let resolvedUserName: string | null = null;
-    let resolvedUserEmail: string | null = null;
+    const caller = await resolveWebChatCaller(request);
+    anonVisitor = caller.kind === 'anon' ? getOrIssueAnonVisitor(request) : null;
+    // Only authenticated integrations may label a conversation as another channel.
+    const channel = caller.kind === 'anon' ? 'web' : parsed.data.channel;
+    const scopes = caller.scopes;
 
-    // 1. Try NextAuth session (cookie-based, used by web/PWA frontend)
-    //    Uses dynamic import so test environments without next/server don't break.
-    try {
-      const { auth } = await import('@/auth');
-      const session = await auth();
-      if (session?.user?.id) {
-        const user = await getUserById(db, session.user.id);
-        if (user) {
-          authUserId = user.id;
-          resolvedUserRole = (user.role as UserRole) ?? 'student';
-          scopes = getScopesForRole(resolvedUserRole);
-          resolvedUserName = user.name;
-          resolvedUserEmail = user.email;
-        }
-      }
-    } catch {
-      // NextAuth unavailable (test env, or no cookies) — continue below
-    }
-
-    // 2. Fall back to Bearer token or API key (used by WhatsApp, Instagram, etc.)
-    if (!authUserId) {
-      try {
-        const authResult = await authenticateRequest(request);
-        if (authResult.authenticated) {
-          authUserId = authResult.user.id;
-          resolvedUserRole = authResult.user.role;
-          scopes = authResult.user.scopes;
-          authTenantId = authResult.user.tenantId;
-        }
-      } catch {
-        // Continue with guest scopes
-      }
-    }
-
-    // 3. Anonymous quotas (per visitor, per IP, new identities per IP, global).
-    if (!authUserId) {
+    // Anonymous quotas (per visitor, per IP, new identities per IP, global).
+    if (anonVisitor) {
       const decision = await getAnonChatLimiter().checkAndConsume({
-        visitorId: rawUserId ?? parsed.data.sessionId,
+        visitorId: anonVisitor.visitorId,
         ip: getClientIp(request),
       });
       if (!decision.allowed) {
-        return anonLimitResponse(decision, parsed.data.language, requestId);
+        return withAnonCookie(anonLimitResponse(decision, parsed.data.language, requestId), anonVisitor);
       }
     }
 
-    const sessionId = parsed.data.sessionId ?? crypto.randomUUID();
-    const sessionLanguage = await getSessionLanguage(parsed.data.sessionId);
-    const userLanguage = await getCanonicalUserLanguage(rawUserId);
-    const language = resolveLanguage({
-      explicit: parsed.data.language,
-      sessionLanguage: sessionLanguage ?? userLanguage,
-    });
-    const canonicalUser = await resolveCanonicalUser({
-      sessionId,
-      externalUserId: rawUserId,
-      language,
+    // Bind the caller to a session they own (or a fresh one).
+    const bound = await bindWebChatSession({
+      request,
+      caller,
+      anonVisitorId: anonVisitor?.visitorId ?? null,
+      requestedSessionId: parsed.data.sessionId,
+      explicitLanguage: parsed.data.language,
       channel,
     });
-
-    await ensureSessionContinuity({
-      sessionId,
-      channel,
-      language,
-      userId: canonicalUser.userId,
-    });
-
-    const resolvedUserId = authUserId ?? canonicalUser.userId;
+    const { sessionId, language } = bound;
+    const resolvedUserId = bound.userId;
 
     const encoder = new TextEncoder();
 
@@ -186,10 +141,10 @@ export async function POST(request: Request) {
             language,
             channel,
             scopes,
-            tenantId: authTenantId,
-            userName: resolvedUserName,
-            userEmail: resolvedUserEmail,
-            userRole: resolvedUserRole,
+            tenantId: caller.tenantId,
+            userName: caller.name,
+            userEmail: caller.email,
+            userRole: caller.role,
           })) {
             switch (event.type) {
               case 'token':
@@ -226,15 +181,27 @@ export async function POST(request: Request) {
       },
     });
 
-    return new Response(stream, {
-      headers: {
-        'Content-Type': 'text/event-stream',
-        'Cache-Control': 'no-cache, no-transform',
-        Connection: 'keep-alive',
-        'X-Accel-Buffering': 'no',
-      },
-    });
-  } catch {
+    return withAnonCookie(
+      new Response(stream, {
+        headers: {
+          'Content-Type': 'text/event-stream',
+          'Cache-Control': 'no-cache, no-transform',
+          Connection: 'keep-alive',
+          'X-Accel-Buffering': 'no',
+        },
+      }),
+      anonVisitor,
+    );
+  } catch (error) {
+    if (error instanceof SessionForbiddenError) {
+      return withAnonCookie(
+        new Response(JSON.stringify({ error: { code: 'FORBIDDEN', message: error.message } }), {
+          status: 403,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+        anonVisitor,
+      );
+    }
     return new Response(
       JSON.stringify({ error: { code: 'INTERNAL_ERROR', message: 'Failed to process request' } }),
       { status: 500, headers: { 'Content-Type': 'application/json' } },

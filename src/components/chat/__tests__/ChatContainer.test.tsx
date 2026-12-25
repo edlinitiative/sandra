@@ -28,9 +28,10 @@ vi.mock('@/lib/client', () => ({
 // Mock useSession hook
 const mockSetSessionId = vi.fn();
 const mockClearSession = vi.fn();
+const storedSession = vi.hoisted(() => ({ id: null as string | null }));
 vi.mock('@/hooks/useSession', () => ({
   useSession: () => ({
-    sessionId: null,
+    sessionId: storedSession.id,
     setSessionId: mockSetSessionId,
     clearSession: mockClearSession,
   }),
@@ -51,6 +52,7 @@ const mockGetConversation = vi.mocked(getConversation);
 describe('ChatContainer', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    storedSession.id = null;
     mockStreamMessage.mockImplementation(async (params, onToken, _onToolCall) => {
       onToken('Hello ');
       onToken('from ');
@@ -114,6 +116,40 @@ describe('ChatContainer', () => {
 
     await waitFor(() => {
       expect(textarea.value).toBe('');
+    });
+  });
+
+  it('follows a new session id the server answers with (e.g. stored session not ours)', async () => {
+    storedSession.id = '11111111-2222-4333-8444-555555555555';
+    const { ChatContainer } = await import('../chat-container');
+    render(<ChatContainer />);
+
+    const textarea = screen.getByRole('textbox');
+    fireEvent.change(textarea, { target: { value: 'Hello' } });
+    fireEvent.submit(textarea.closest('form')!);
+
+    await waitFor(() => {
+      expect(mockSetSessionId).toHaveBeenCalledWith('session-123');
+    });
+  });
+
+  it('never sends a stored channel session id (voice:…) to the web chat route', async () => {
+    storedSession.id = 'voice:11111111-2222-4333-8444-555555555555';
+    const { ChatContainer } = await import('../chat-container');
+    render(<ChatContainer />);
+
+    const textarea = screen.getByRole('textbox');
+    fireEvent.change(textarea, { target: { value: 'Hello' } });
+    fireEvent.submit(textarea.closest('form')!);
+
+    await waitFor(() => {
+      expect(mockStreamMessage).toHaveBeenCalledWith(
+        expect.objectContaining({ sessionId: undefined }),
+        expect.any(Function),
+        expect.any(Function),
+        expect.any(AbortSignal),
+      );
+      expect(mockSetSessionId).toHaveBeenCalledWith('session-123');
     });
   });
 
