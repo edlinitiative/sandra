@@ -37,6 +37,8 @@ const ROLE_SCOPES: Record<UserRole, string[]> = {
   educator: [
     'knowledge:read',
     'repos:read',
+    // Internal GitHub tooling (repo metadata, PR status) — staff only
+    'repos:internal',
     'profile:read',
     'enrollments:read',
     'enrollments:write',
@@ -58,6 +60,7 @@ const ROLE_SCOPES: Record<UserRole, string[]> = {
   admin: [
     'knowledge:read',
     'repos:read',
+    'repos:internal',
     'profile:read',
     'enrollments:read',
     'enrollments:write',
@@ -88,6 +91,31 @@ const ROLE_SCOPES: Record<UserRole, string[]> = {
     'whatsapp:groups',
   ],
 };
+
+/**
+ * Scopes that expose internal / private data (GitHub repos & PRs, Google
+ * Workspace, admin tooling). These must never be granted to the `guest` role
+ * (anonymous web visitors, unlinked WhatsApp/Instagram/voice users).
+ * Enforced by src/lib/auth/__tests__/guest-tool-access.test.ts.
+ */
+export const GUEST_FORBIDDEN_SCOPES = [
+  'repos:internal',
+  'admin:read',
+  'admin:write',
+  'admin:tools',
+  'audit:read',
+  'actions:approve',
+  'drive:read',
+  'drive:write',
+  'gmail:read',
+  'gmail:draft',
+  'gmail:send',
+  'contacts:read',
+  'forms:read',
+  'forms:write',
+  'zoom:meeting',
+  'whatsapp:groups',
+] as const;
 
 /** Get all scopes granted to a role. */
 export function getScopesForRole(role: UserRole): string[] {
@@ -128,6 +156,7 @@ export const PRIVATE_SCOPES = [
   'applications:read',
   'applications:write',
   'admin:tools',
+  'repos:internal',
   'actions:submit',
   'actions:approve',
   // Google Workspace scopes are always audited

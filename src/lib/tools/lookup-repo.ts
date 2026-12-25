@@ -20,7 +20,8 @@ const lookupRepoInfo: SandraTool = {
     required: [],
   },
   inputSchema,
-  requiredScopes: ['repos:read'],
+  // Staff only: guests / anonymous visitors must not enumerate internal repos or PRs.
+  requiredScopes: ['repos:internal'],
 
   async handler(input: unknown, _context: ToolContext): Promise<ToolResult> {
     const params = inputSchema.parse(input);
