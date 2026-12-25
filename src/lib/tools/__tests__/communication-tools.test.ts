@@ -72,6 +72,13 @@ vi.mock('@/lib/db', () => ({
 
 vi.stubGlobal('fetch', mockFetch);
 
+// summarizeDocument fetches URLs through the SSRF guard (node:http), not fetch.
+const mockSafeFetchText = vi.fn();
+vi.mock('@/lib/security/url-guard', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/security/url-guard')>();
+  return { ...actual, safeFetchText: (...a: unknown[]) => mockSafeFetchText(...a) };
+});
+
 // ─── Import tools ─────────────────────────────────────────────────────────────
 
 import '@/lib/tools/send-whatsapp-message';
@@ -208,16 +215,28 @@ describe('summarizeDocument', () => {
     expect(data.summary).toBe('Sandra has made great progress.');
   });
 
-  it('summarizes a URL using fetch', async () => {
-    mockFetch.mockResolvedValueOnce({
-      ok: true,
-      text: async () => '<html><body>Page content here</body></html>',
+  it('summarizes a URL using the SSRF-safe fetcher', async () => {
+    mockSafeFetchText.mockResolvedValueOnce({
+      status: 200,
+      url: 'https://example.com/',
+      contentType: 'text/html',
+      body: '<html><body>Page content here</body></html>',
     });
     mockChatCreate.mockResolvedValueOnce({
       choices: [{ message: { content: 'A page about things.' } }],
     });
     const result = await tool.handler({ type: 'url', url: 'https://example.com' }, anonCtx);
     expect(result.success).toBe(true);
+    expect(mockSafeFetchText).toHaveBeenCalledWith('https://example.com', expect.objectContaining({ maxRedirects: 3 }));
+  });
+
+  it('refuses internal URLs without fetching (SSRF)', async () => {
+    const { UnsafeUrlError } = await import('@/lib/security/url-guard');
+    mockSafeFetchText.mockRejectedValueOnce(new UnsafeUrlError('That address is not allowed'));
+    const result = await tool.handler({ type: 'url', url: 'http://169.254.169.254/latest/meta-data/' }, anonCtx);
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/can't be fetched/);
+    expect(mockChatCreate).not.toHaveBeenCalled();
   });
 });
 

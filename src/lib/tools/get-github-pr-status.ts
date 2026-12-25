@@ -4,7 +4,7 @@
  * Returns PR metadata, review state (approved/changes-requested/pending),
  * CI check runs, and a merge-readiness summary.
  *
- * Required scopes: repos:read
+ * Required scopes: repos:internal (staff only — educator/admin)
  */
 
 import { z } from 'zod';
@@ -34,7 +34,8 @@ const getGithubPrStatusTool: SandraTool = {
     required: ['owner', 'repo', 'pullNumber'],
   },
   inputSchema,
-  requiredScopes: ['repos:read'],
+  // Staff only: guests / anonymous visitors must not enumerate internal repos or PRs.
+  requiredScopes: ['repos:internal'],
 
   async handler(input: unknown, context: ToolContext): Promise<ToolResult> {
     const params = inputSchema.parse(input);

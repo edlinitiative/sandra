@@ -298,9 +298,9 @@ describe('createGithubIssue', () => {
 describe('getGithubPrStatus', () => {
   const tool = toolRegistry.get('getGithubPrStatus')!;
 
-  it('is registered with repos:read scope', () => {
+  it('is registered with repos:internal scope', () => {
     expect(tool).toBeDefined();
-    expect(tool.requiredScopes).toContain('repos:read');
+    expect(tool.requiredScopes).toContain('repos:internal');
   });
 
   it('rejects missing pullNumber', async () => {

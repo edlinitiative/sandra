@@ -36,6 +36,7 @@ import { getScopesForRole } from '@/lib/auth';
 import { authenticateRequest } from '@/lib/auth/middleware';
 import { setCorrelationId, clearCorrelationId } from '@/lib/tools/resilience';
 import { generateRequestId, createLogger } from '@/lib/utils';
+import { anonLimitResponse, getAnonChatLimiter, getClientIp } from '@/lib/security/anon-chat-limits';
 
 const log = createLogger('api:voice:chat');
 
@@ -50,6 +51,18 @@ export async function POST(request: Request) {
   const voiceAuthUserId = auth.authenticated ? auth.user.id : 'anonymous-voice';
 
   try {
+    // Anonymous quotas — checked before any Whisper/LLM/TTS spend and before
+    // identity rows are created. Signed-in callers are not affected.
+    if (!auth.authenticated) {
+      const decision = await getAnonChatLimiter().checkAndConsume({
+        visitorId: request.headers.get('x-session-id') ?? undefined,
+        ip: getClientIp(request),
+      });
+      if (!decision.allowed) {
+        return anonLimitResponse(decision, request.headers.get('x-language') ?? undefined, requestId);
+      }
+    }
+
     let formData: FormData;
     try {
       formData = await request.formData();

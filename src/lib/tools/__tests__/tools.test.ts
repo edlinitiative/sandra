@@ -23,7 +23,7 @@ const mockRetrieve = vi.mocked(retrieveContext);
 
 const baseContext: ToolContext = {
   sessionId: 'sess_1',
-  scopes: ['knowledge:read', 'repos:read'],
+  scopes: ['knowledge:read', 'repos:read', 'repos:internal'],
 };
 
 describe('searchKnowledgeBase tool', () => {
@@ -92,7 +92,7 @@ describe('lookupRepoInfo tool', () => {
 
   it('has correct name and scopes', () => {
     expect(lookupRepoInfo.name).toBe('lookupRepoInfo');
-    expect(lookupRepoInfo.requiredScopes).toContain('repos:read');
+    expect(lookupRepoInfo.requiredScopes).toContain('repos:internal');
   });
 
   it('returns all active repos when no repoName provided', async () => {

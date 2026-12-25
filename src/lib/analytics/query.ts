@@ -39,7 +39,8 @@ export async function getAnalyticsSummary(
 
   const to = toDate ?? new Date();
   const from = fromDate ?? new Date(to.getTime() - 24 * 60 * 60 * 1000);
-  const where = { createdAt: { gte: from, lte: to } };
+  // Exclude the anonymous-chat quota bookkeeping rows (see src/lib/security/anon-chat-limits.ts).
+  const where = { createdAt: { gte: from, lte: to }, eventType: { not: 'anon_chat_quota' } };
 
   // Total events
   const totalEvents = await prisma.analyticsEvent.count({ where });

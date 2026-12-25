@@ -15,6 +15,7 @@ import { getMessage } from '@/lib/google/gmail';
 import { getAIProvider } from '@/lib/ai';
 import { env } from '@/lib/config';
 import { db } from '@/lib/db';
+import { safeFetchText, UnsafeUrlError } from '@/lib/security/url-guard';
 
 const inputSchema = z.object({
   type: z
@@ -44,12 +45,12 @@ const inputSchema = z.object({
 });
 
 async function fetchUrlContent(url: string): Promise<string> {
-  const res = await fetch(url, {
-    headers: { 'User-Agent': 'Sandra-AI-Agent/1.0' },
-    signal: AbortSignal.timeout(10_000),
-  });
-  if (!res.ok) throw new Error(`Failed to fetch URL: ${res.status}`);
-  const html = await res.text();
+  // SSRF-safe fetch: validates scheme/host/port, resolves DNS and refuses
+  // internal addresses, pins the connection, re-checks every redirect hop,
+  // and caps size + time. See src/lib/security/url-guard.ts.
+  const res = await safeFetchText(url, { timeoutMs: 10_000, maxBytes: 2 * 1024 * 1024, maxRedirects: 3 });
+  if (res.status < 200 || res.status >= 300) throw new Error(`Failed to fetch URL: ${res.status}`);
+  const html = res.body;
   // Strip HTML tags for basic text extraction
   return html
     .replace(/<script[^>]*>[\s\S]*?<\/script>/gi, '')
@@ -169,6 +170,13 @@ const summarizeDocumentTool: SandraTool = {
         },
       };
     } catch (error) {
+      if (error instanceof UnsafeUrlError) {
+        return {
+          success: false,
+          data: null,
+          error: `This URL can't be fetched: ${error.message}. Only public web pages (http/https, standard ports) are supported.`,
+        };
+      }
       return {
         success: false,
         data: null,

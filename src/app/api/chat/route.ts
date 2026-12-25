@@ -10,6 +10,7 @@ import { setCorrelationId, clearCorrelationId } from '@/lib/tools/resilience';
 import { errorResponse, SandraError, ProviderError, ValidationError, chatInputSchema, sanitizeInput, generateRequestId, successResponse, apiErrorResponse } from '@/lib/utils';
 import { env, APP_NAME } from '@/lib/config';
 import { checkSlidingWindowRateLimit } from '@/lib/utils/rate-limit';
+import { anonLimitResponse, getAnonChatLimiter, getClientIp } from '@/lib/security/anon-chat-limits';
 import { db, getUserById } from '@/lib/db';
 import type { UserRole } from '@/lib/auth/types';
 
@@ -77,10 +78,7 @@ export async function POST(request: Request) {
       language: rawLanguage,
     } = parsed.data;
 
-    const clientIp =
-      request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ??
-      request.headers.get('x-real-ip') ??
-      '127.0.0.1';
+    const clientIp = getClientIp(request);
 
     const chatRateLimit = checkSlidingWindowRateLimit({
       key: `chat:${rawUserId ?? rawSessionId ?? clientIp}`,
@@ -106,6 +104,62 @@ export async function POST(request: Request) {
     }
 
     const message = sanitizeInput(parsed.data.message);
+
+    // Resolve auth FIRST — before any user/session rows are created — so that
+    // unauthenticated visitors can be held to the anonymous quotas.
+    // NextAuth session first, then Bearer token / API key, then guest.
+    let scopes = getScopesForRole('guest');
+    let authTenantId: string | undefined;
+    let authUserId: string | null = null;
+    let resolvedUserRole: UserRole = 'guest';
+    let resolvedUserName: string | null = null;
+    let resolvedUserEmail: string | null = null;
+
+    // 1. Try NextAuth session (cookie-based, used by web/PWA frontend)
+    //    Uses dynamic import so test environments without next/server don't break.
+    try {
+      const { auth } = await import('@/auth');
+      const session = await auth();
+      if (session?.user?.id) {
+        const user = await getUserById(db, session.user.id);
+        if (user) {
+          authUserId = user.id;
+          resolvedUserRole = (user.role as UserRole) ?? 'student';
+          scopes = getScopesForRole(resolvedUserRole);
+          resolvedUserName = user.name;
+          resolvedUserEmail = user.email;
+        }
+      }
+    } catch {
+      // NextAuth unavailable (test env, or no cookies) — continue below
+    }
+
+    // 2. Fall back to Bearer token or API key (used by WhatsApp, Instagram, etc.)
+    if (!authUserId) {
+      try {
+        const authResult = await authenticateRequest(request);
+        if (authResult.authenticated) {
+          authUserId = authResult.user.id;
+          resolvedUserRole = authResult.user.role;
+          scopes = authResult.user.scopes;
+          authTenantId = authResult.user.tenantId;
+        }
+      } catch {
+        // Continue with guest scopes
+      }
+    }
+
+    // 3. Anonymous quotas (per visitor, per IP, new identities per IP, global).
+    if (!authUserId) {
+      const decision = await getAnonChatLimiter().checkAndConsume({
+        visitorId: rawUserId ?? rawSessionId,
+        ip: clientIp,
+      });
+      if (!decision.allowed) {
+        return anonLimitResponse(decision, rawLanguage, requestId);
+      }
+    }
+
     const sessionId = rawSessionId ?? crypto.randomUUID();
     const sessionLanguage = await getSessionLanguage(rawSessionId);
     const userLanguage = await getCanonicalUserLanguage(rawUserId);
@@ -127,47 +181,7 @@ export async function POST(request: Request) {
       userId: canonicalUser.userId,
     });
 
-    // Resolve auth scopes — try NextAuth session first, then Bearer token, then guest
-    let scopes = getScopesForRole('guest');
-    let authTenantId: string | undefined;
-    let resolvedUserId = canonicalUser.userId;
-    let resolvedUserRole: UserRole = 'guest';
-    let resolvedUserName: string | null = null;
-    let resolvedUserEmail: string | null = null;
-
-    // 1. Try NextAuth session (cookie-based, used by web/PWA frontend)
-    //    Uses dynamic import so test environments without next/server don't break.
-    try {
-      const { auth } = await import('@/auth');
-      const session = await auth();
-      if (session?.user?.id) {
-        const user = await getUserById(db, session.user.id);
-        if (user) {
-          resolvedUserId = user.id;
-          resolvedUserRole = (user.role as UserRole) ?? 'student';
-          scopes = getScopesForRole(resolvedUserRole);
-          resolvedUserName = user.name;
-          resolvedUserEmail = user.email;
-        }
-      }
-    } catch {
-      // NextAuth unavailable (test env, or no cookies) — continue below
-    }
-
-    // 2. Fall back to Bearer token or API key (used by WhatsApp, Instagram, etc.)
-    if (resolvedUserId === canonicalUser.userId && !scopes.some((s) => s !== 'knowledge:read' && s !== 'repos:read')) {
-      try {
-        const authResult = await authenticateRequest(request);
-        if (authResult.authenticated) {
-          resolvedUserId = authResult.user.id;
-          resolvedUserRole = authResult.user.role;
-          scopes = authResult.user.scopes;
-          authTenantId = authResult.user.tenantId;
-        }
-      } catch {
-        // Continue with guest scopes
-      }
-    }
+    const resolvedUserId = authUserId ?? canonicalUser.userId;
 
     // Demo mode: return canned response when API key is not configured
     if (isApiKeyMissing()) {
